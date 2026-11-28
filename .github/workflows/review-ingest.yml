@@ -1,0 +1,99 @@
+name: Review Ingest
+
+on:
+  workflow_call:
+    inputs:
+      repo_name:
+        description: 'Repository name (e.g. Ijima) — the memory project field'
+        required: true
+        type: string
+      wall:
+        description: 'Org wall namespace to land on (e.g. ns_ia_shared)'
+        required: true
+        type: string
+      pr_number:
+        description: 'The PR number whose review comments are ingested'
+        required: true
+        type: number
+    secrets:
+      IJIMA_REVIEW_INGEST_TOKEN:
+        description: 'Bearer token: a principal with memory:write + membership in the wall'
+        required: true
+      IJIMA_INGEST_URL:
+        description: 'The daemon base URL (topology-private — never a literal in public files)'
+        required: true
+      IJIMA_TS_AUTH_KEY:
+        description: 'Ephemeral Tailscale auth key (the runner joins the tailnet for the job duration)'
+        required: true
+
+jobs:
+  ingest:
+    name: Ingest PR review comments to Ijima
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Join tailnet
+        uses: tailscale/github-action@v3
+        with:
+          authkey: ${{ secrets.IJIMA_TS_AUTH_KEY }}
+          host: review-ingest-${{ github.run_id }}
+
+      - name: Ingest review comments
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ inputs.repo_name }}
+          PR: ${{ inputs.pr_number }}
+          WALL: ${{ inputs.wall }}
+          URL: ${{ secrets.IJIMA_INGEST_URL }}
+          TOKEN: ${{ secrets.IJIMA_REVIEW_INGEST_TOKEN }}
+        run: |
+          set -euo pipefail
+          # Fetch every inline review comment on the PR (all pages).
+          COMMENTS=$(gh api --paginate \
+            "repos/${{ github.repository_owner }}/${REPO}/pulls/${PR}/comments" \
+            --jq '.[] | @base64')
+
+          ingested=0
+          skipped=0
+          for CB64 in ${COMMENTS}; do
+            C=$(echo "${CB64}" | base64 -d)
+            BODY=$(echo "$C" | jq -r '.body')
+            COMMENT_ID=$(echo "$C" | jq -r '.id')
+            CREATED=$(echo "$C" | jq -r '.created_at')
+            PERMALINK=$(echo "$C" | jq -r '.html_url')
+            # jq quoting: build the full Memory JSON with jq itself.
+            PAYLOAD=$(jq -n \
+              --arg id "rvc-${REPO}-${PR}-${COMMENT_ID}" \
+              --arg content "$BODY" \
+              --arg project "$REPO" \
+              --arg topic "review" \
+              --arg session_id "$PR" \
+              --arg created "$CREATED" \
+              --arg cite "$PERMALINK" \
+              '{
+                id: $id,
+                content: $content,
+                project: $project,
+                topic: $topic,
+                source: "Explicit",
+                harness: "Pi",
+                session_id: $session_id,
+                origin: "local",
+                authority: "local",
+                importance: 0.5,
+                evidence: "Interpreted",
+                citations: [ { kind: "Url", locator: $cite } ],
+                created_at: $created
+              }')
+            CODE=$(curl -s -o /dev/null -w "%{http_code}" \
+              -X POST "${URL}/memories?namespace=${WALL}" \
+              -H "authorization: Bearer ${TOKEN}" \
+              -H "content-type: application/json" \
+              -d "$PAYLOAD")
+            case "$CODE" in
+              200) ingested=$((ingested+1)) ;;
+              409) skipped=$((skipped+1)) ;;  # content-hash duplicate: idempotent re-run
+              *) echo "::error::ingest failed for comment ${COMMENT_ID} (HTTP ${CODE})"; exit 1 ;;
+            esac
+          done
+          echo "ingested=${ingested} duplicates-skipped=${skipped}"
