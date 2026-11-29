@@ -48,10 +48,27 @@ jobs:
           TOKEN: ${{ secrets.IJIMA_REVIEW_INGEST_TOKEN }}
         run: |
           set -euo pipefail
-          # Fetch every inline review comment on the PR (all pages).
+          # Bot-authored PRs (dependabot, github-actions, renovate, ...) are
+          # never ingested: their comment threads are repetitive dependency
+          # noise that would poison the fine-tuning corpus. Same filter at
+          # the comment level for bot comments on human PRs. Agent review
+          # loops post as real users and are unaffected.
+          PR_AUTHOR_TYPE=$(gh api \
+            "repos/${{ github.repository_owner }}/${REPO}/pulls/${PR}" \
+            --jq '.user.type')
+          PR_AUTHOR_LOGIN=$(gh api \
+            "repos/${{ github.repository_owner }}/${REPO}/pulls/${PR}" \
+            --jq '.user.login')
+          if [ "${PR_AUTHOR_TYPE}" = "Bot" ] || [[ "${PR_AUTHOR_LOGIN}" == *\[bot\] ]]; then
+            echo "skipped: PR #${PR} is bot-authored (${PR_AUTHOR_LOGIN}) — no ingest (dataset hygiene)"
+            exit 0
+          fi
+
+          # Fetch every inline review comment on the PR (all pages),
+          # excluding bot-authored comments.
           COMMENTS=$(gh api --paginate \
             "repos/${{ github.repository_owner }}/${REPO}/pulls/${PR}/comments" \
-            --jq '.[] | @base64')
+            --jq '[.[] | select(.user.type != "Bot" and ((.user.login | endswith("[bot]")) | not))] | .[] | @base64')
 
           ingested=0
           skipped=0
