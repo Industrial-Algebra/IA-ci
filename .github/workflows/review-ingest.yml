@@ -43,7 +43,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ inputs.repo_name }}
           PR: ${{ inputs.pr_number }}
-          WALL: ${{ inputs.wall }}
+          WALL: ns_ia_review  # dedicated ingest corpus wall (operator decision 2026-11-29);
+                       # the caller-provided `wall` input is accepted but ignored
+                       # until callers are cleaned up
           URL: ${{ secrets.IJIMA_INGEST_URL }}
           TOKEN: ${{ secrets.IJIMA_REVIEW_INGEST_TOKEN }}
         run: |
